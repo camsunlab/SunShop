@@ -1,0 +1,14 @@
+# Copy this file to .email (in the same folder) and fill it in, then restart SunShop.
+# .email is kept out of git because it holds a password.
+# Check it with:  .venv\Scripts\python manage.py send_test_email you@cam.ac.uk
+
+# University (Exchange Online) mailbox. SMTP sign-in must be allowed for the account,
+# and accounts with multi-factor sign-in usually need an app password.
+HOST = smtp.office365.com
+PORT = 587
+TLS = yes
+USER = sunshop-mailbox@cam.ac.uk
+PASSWORD = the-password
+
+# Sender address shown on the emails (defaults to USER; Exchange only allows addresses the account may send as).
+# FROM = SunShop <sunshop-mailbox@cam.ac.uk>

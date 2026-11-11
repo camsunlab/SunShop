@@ -2,12 +2,16 @@
 Request lifecycle. Every status change goes through here so the rules, the audit
 trail and the email notifications stay in one place.
 """
+import logging
+
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.mail import send_mail
 from django.utils import timezone
 
 from .models import Event, Method, Status
+
+log_ = logging.getLogger(__name__)
 
 PI_GROUP = "PI"
 PURCHASER_GROUP = "Purchaser"
@@ -207,5 +211,9 @@ def notify(req, to, subject, body, cc=()):
         return
     body = f"{body}\n\n#{req.pk} {req.item_name} – £{req.total:,.2f}\n{site_url(req)}\n"
     # cc'd people are sent the same message; send_mail has no cc argument.
-    send_mail(f"[SunShop] {subject}", body, None, to + cc, fail_silently=True)
+    # A mail problem shouldn't stop the request going through, but it should show up in the log.
+    try:
+        send_mail(f"[SunShop] {subject}", body, None, to + cc)
+    except Exception:
+        log_.exception("Couldn't send email %r to %s", subject, ", ".join(to + cc))
 

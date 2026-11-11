@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -22,15 +23,32 @@ def lan_ip():
         return s.getsockname()[0]
 
 
-def tailscale_ip():
+def tailscale_ip(wait=int(os.environ.get("SUNSHOP_TAILSCALE_WAIT", "180"))):
     # This PC's fixed 100.x.y.z Tailscale address, or None if Tailscale isn't installed/running.
     # (MagicDNS names don't resolve on our tailnet, so lab members use the IP.)
+    # At boot the scheduled task can start before Tailscale is up, so keep asking for up to
+    # `wait` seconds; otherwise the Tailscale IP is missing from ALLOWED_HOSTS (400 errors).
     exe = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
-    try:
-        out = subprocess.run([exe, "status", "--json"], capture_output=True, encoding="utf-8", timeout=10).stdout
-        return json.loads(out)["Self"]["TailscaleIPs"][0]
-    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
-        return None
+    if not Path(exe).exists():
+        return None  # Tailscale not installed: nothing to wait for.
+    deadline = time.monotonic() + wait
+    announced = False
+    while True:
+        try:
+            out = subprocess.run([exe, "status", "--json"], capture_output=True, encoding="utf-8", timeout=10).stdout
+            status = json.loads(out)
+            ips = status["Self"]["TailscaleIPs"]
+            if status.get("BackendState") == "Running" and ips:
+                return ips[0]
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+            pass
+        if time.monotonic() >= deadline:
+            print(f"Tailscale not up after {wait}s; serving without the Tailscale address.")
+            return None
+        if not announced:
+            print(f"Waiting up to {wait}s for Tailscale...")
+            announced = True
+        time.sleep(5)
 
 
 def secret_key():

@@ -148,10 +148,37 @@ LOGIN_URL = 'login'
 LOGIN_REDIRECT_URL = 'home'
 LOGOUT_REDIRECT_URL = 'login'
 
-# Email notifications. Printed to the console until SMTP is configured, e.g.
-# EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend', EMAIL_HOST = ..., etc.
-EMAIL_BACKEND = os.environ.get('SUNSHOP_EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
-DEFAULT_FROM_EMAIL = os.environ.get('SUNSHOP_FROM_EMAIL', 'sunshop@localhost')
+# Email notifications. Until a mail account is set up in .email (see email_settings.example),
+# they are only printed to the console / logs\server.log.
+def _email_settings():
+    path = BASE_DIR / '.email'
+    if not path.exists():
+        return {}
+    pairs = (line.split('=', 1) for line in path.read_text(encoding='utf-8').splitlines()
+             if '=' in line and not line.lstrip().startswith('#'))
+    return {k.strip().upper(): v.strip() for k, v in pairs}
+
+
+_email = _email_settings()
+if _email.get('HOST'):
+    EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+    EMAIL_HOST = _email['HOST']
+    EMAIL_PORT = int(_email.get('PORT', 587))
+    EMAIL_HOST_USER = _email.get('USER', '')
+    EMAIL_HOST_PASSWORD = _email.get('PASSWORD', '')
+    EMAIL_USE_TLS = _email.get('TLS', 'yes').lower() in ('1', 'yes', 'true')
+    EMAIL_TIMEOUT = 20
+else:
+    EMAIL_BACKEND = os.environ.get('SUNSHOP_EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
+DEFAULT_FROM_EMAIL = _email.get('FROM') or _email.get('USER') or os.environ.get('SUNSHOP_FROM_EMAIL', 'sunshop@localhost')
 
 # SunShop
 SUNSHOP_SITE_URL = os.environ.get('SUNSHOP_SITE_URL', 'http://127.0.0.1:8000')
+
+# Show failed notification emails in logs\server.log.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'loggers': {'purchasing': {'handlers': ['console'], 'level': 'INFO'}},
+}
