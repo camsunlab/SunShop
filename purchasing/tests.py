@@ -108,10 +108,150 @@ class WorkflowTests(TestCase):
         self.assertEqual(req.status, Status.TO_ORDER)
         self.assertIsNone(req.pi_decision_at)
 
-    def test_approved_request_cannot_be_edited(self):
+    def test_ordered_request_cannot_be_edited(self):
         req = self.make("500")
         workflow.perform(req, self.pi, "approve")
+        self.assertTrue(workflow.can_edit(req, self.student))
+        workflow.perform(req, self.buyer, "ordered", {})
         self.assertFalse(workflow.can_edit(req, self.student))
+        other = User.objects.create_user("other", "o@lab.ac.uk", "pw")
+        self.assertFalse(workflow.can_edit(self.make("500"), other))
+
+    def edit_data(self, req, **changes):
+        data = {"item_name": req.item_name, "spec": req.spec, "vendor": "THORLABS LTD", "purchase_link": "",
+                "quantity": req.quantity, "unit_price": req.unit_price, "shipping": req.shipping,
+                "grant_code": req.grant_code, "project": "", "method": req.method, "needed_by": "", "notes": ""}
+        data.update(changes)
+        return data
+
+    def test_requester_edits_approved_request(self):
+        """Fixing a mistake after approval sends it back to the PI and tells the purchaser to hold off."""
+        req = self.make("500")
+        workflow.perform(req, self.pi, "approve")
+        self.client.force_login(self.student)
+        url = reverse("request_edit", args=[req.pk])
+        self.assertContains(self.client.get(req.get_absolute_url()), url)
+        self.assertContains(self.client.get(url), "even though it was already approved")
+        mail.outbox.clear()
+        self.client.post(url, self.edit_data(req, quantity=2, grant_code="G9"))
+        req.refresh_from_db()
+        self.assertEqual((req.status, req.quantity, req.grant_code), (Status.AWAITING_PI, 2, "G9"))
+        self.assertIsNone(req.pi_decision_at)
+        event = req.events.get(action="resubmitted")
+        self.assertIn("Quantity: 1 → 2", event.message)
+        self.assertIn("Grant code: G1 → G9", event.message)
+        subjects = {m.subject: m.to for m in mail.outbox}
+        self.assertEqual(subjects["[SunShop] Don't order yet: Thing"], ["clara@lab.ac.uk"])
+        self.assertIn("[SunShop] Approval needed: Thing (£1,000.00)", subjects)
+
+    def test_requester_deletes_request(self):
+        req = self.make("500")
+        url = reverse("request_delete", args=[req.pk])
+        other = User.objects.create_user("other", "o@lab.ac.uk", "pw")
+        self.client.force_login(other)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        self.client.force_login(self.student)
+        self.assertContains(self.client.get(req.get_absolute_url()), url)
+        self.assertEqual(self.client.get(url).status_code, 405)  # POST only
+        self.client.post(reverse("request_upload", args=[req.pk]),
+                         {"upload-kind": "spec", "upload-file": SimpleUploadedFile("s.pdf", b"%PDF")})
+        path = req.attachments.get().file.path
+        self.assertTrue(os.path.exists(path))
+        mail.outbox.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(url)
+        self.assertRedirects(resp, reverse("home"))
+        self.assertFalse(PurchaseRequest.objects.filter(pk=req.pk).exists())
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(mail.outbox[-1].to, ["shijing@lab.ac.uk"])  # the PI was waiting on it
+        self.assertIn("deleted", mail.outbox[-1].subject)
+
+    def test_only_untouched_requests_can_be_deleted(self):
+        self.assertTrue(workflow.can_delete(self.make("50"), self.student))
+        self.assertTrue(workflow.can_delete(self.make("50", method=Method.STORE), self.student))
+        rejected = self.make("500")
+        workflow.perform(rejected, self.pi, "reject", {"note": "No"})
+        self.assertTrue(workflow.can_delete(rejected, self.student))
+        approved = self.make("500")
+        workflow.perform(approved, self.pi, "approve")
+        self.assertFalse(workflow.can_delete(approved, self.student))  # cancel it instead
+        ordered = self.make("50")
+        workflow.perform(ordered, self.buyer, "ordered", {})
+        self.assertFalse(workflow.can_delete(ordered, self.student))
+        imported = self.make("50")
+        imported.import_key = "PO-1"
+        self.assertFalse(workflow.can_delete(imported, self.student))
+        self.client.force_login(self.student)
+        resp = self.client.post(reverse("request_delete", args=[approved.pk]))
+        self.assertRedirects(resp, approved.get_absolute_url())
+        self.assertTrue(PurchaseRequest.objects.filter(pk=approved.pk).exists())
+
+    def amend_data(self, req, **changes):
+        data = {"item_name": req.item_name, "spec": req.spec, "vendor": req.vendor, "purchase_link": "",
+                "quantity": req.quantity, "unit_price": req.unit_price, "shipping": req.shipping,
+                "grant_code": req.grant_code, "project": "", "needed_by": "", "notes": "", "reason": "Typo"}
+        if req.ordered_at:
+            data.update({"order_reference": req.order_reference, "ordered_at": req.ordered_at.isoformat(),
+                         "actual_price": "" if req.actual_price is None else req.actual_price,
+                         "replacement_details": ""})
+        data.update(changes)
+        return data
+
+    def test_purchaser_can_amend_ordered_request(self):
+        req = self.make("500")
+        workflow.perform(req, self.pi, "approve")
+        workflow.perform(req, self.buyer, "ordered", {"order_reference": "PO-1"})
+        url = reverse("request_amend", args=[req.pk])
+        # Only purchasers can amend
+        self.client.force_login(self.student)
+        self.assertNotContains(self.client.get(req.get_absolute_url()), url)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.client.force_login(self.buyer)
+        self.assertContains(self.client.get(req.get_absolute_url()), url)
+        self.assertContains(self.client.get(url), "PO / order number")
+        # The reason is required
+        self.client.post(url, self.amend_data(req, grant_code="G2", reason=""))
+        req.refresh_from_db()
+        self.assertEqual(req.grant_code, "G1")
+        mail.outbox.clear()
+        resp = self.client.post(url, self.amend_data(req, grant_code="G2", order_reference="PO-2", actual_price="480.50"))
+        self.assertRedirects(resp, req.get_absolute_url())
+        req.refresh_from_db()
+        self.assertEqual((req.grant_code, req.order_reference, req.actual_price), ("G2", "PO-2", Decimal("480.50")))
+        self.assertEqual(req.status, Status.ORDERED)  # not resubmitted
+        self.assertIsNotNone(req.pi_decision_at)
+        event = req.events.get(action="amended")
+        self.assertIn("Grant code: G1 → G2", event.message)
+        self.assertIn("PO-1 → PO-2", event.message)
+        self.assertIn("Reason: Typo", event.message)
+        self.assertEqual(mail.outbox[-1].to, ["student@lab.ac.uk"])
+
+    def test_amend_with_no_changes_logs_nothing(self):
+        req = self.make("500")
+        workflow.perform(req, self.pi, "approve")
+        self.client.force_login(self.buyer)
+        self.client.post(reverse("request_amend", args=[req.pk]), self.amend_data(req))
+        self.assertFalse(req.events.filter(action="amended").exists())
+
+    def test_amend_into_higher_tier_goes_back_to_pi(self):
+        req = self.make("500")
+        workflow.perform(req, self.pi, "approve")
+        self.client.force_login(self.buyer)
+        self.client.post(reverse("request_amend", args=[req.pk]), self.amend_data(req, unit_price="2500"))
+        req.refresh_from_db()
+        self.assertEqual(req.status, Status.AWAITING_PI)
+        self.assertIsNone(req.pi_decision_at)
+        # Small purchase amended above £200 needs approval it never had
+        small = self.make("50")
+        self.client.post(reverse("request_amend", args=[small.pk]), self.amend_data(small, unit_price="300"))
+        small.refresh_from_db()
+        self.assertEqual(small.status, Status.AWAITING_PI)
+        # Within the approved tier, it stays approved
+        mid = self.make("500")
+        workflow.perform(mid, self.pi, "approve")
+        self.client.post(reverse("request_amend", args=[mid.pk]), self.amend_data(mid, unit_price="550"))
+        mid.refresh_from_db()
+        self.assertEqual((mid.status, mid.total), (Status.TO_ORDER, Decimal("550.00")))
 
     def test_quote_required_from_2000(self):
         self.client.force_login(self.student)

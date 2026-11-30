@@ -13,7 +13,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from . import workflow
-from .forms import (AttachmentForm, CommentForm, SupplierForm, NoteForm, OrderedForm, PurchaseRequestForm,
+from .forms import (AmendForm, AttachmentForm, CommentForm, SupplierForm, NoteForm, OrderedForm, PurchaseRequestForm,
                     ReceivedForm, SignUpForm)
 from .models import Attachment, OPEN_STATUSES, PurchaseRequest, Status, Supplier
 from .rules import TIERS
@@ -89,6 +89,7 @@ def request_edit(request, pk):
         messages.error(request, "This request can no longer be edited.")
         return redirect(req)
     kinds = set(req.attachments.values_list("kind", flat=True))
+    before = workflow.snapshot(req, PurchaseRequestForm.Meta.fields + ("status",))
     form = PurchaseRequestForm(request.POST or None, request.FILES or None, instance=req,
                                has_quote=Attachment.Kind.QUOTE in kinds,
                                has_receipt=Attachment.Kind.RECEIPT in kinds)
@@ -98,10 +99,49 @@ def request_edit(request, pk):
             attach(req, request.user, Attachment.Kind.QUOTE, form.cleaned_data.get("quote"))
             attach(req, request.user, Attachment.Kind.SPEC, form.cleaned_data.get("spec_file"))
             attach(req, request.user, Attachment.Kind.RECEIPT, form.cleaned_data.get("receipt"))
-            workflow.submit(req, request.user, resubmit=True)
-        messages.success(request, "Request updated and resubmitted.")
+            workflow.resubmit(req, request.user, before)
+        messages.success(request, f"Request updated and resubmitted – {req.get_status_display().lower()}.")
         return redirect(req)
-    return render(request, "purchasing/request_form.html", {"form": form, "tiers": TIERS, "req": req})
+    return render(request, "purchasing/request_form.html", {
+        "form": form, "tiers": TIERS, "req": req,
+        "was_approved": before["status"] == Status.TO_ORDER and req.pi_decision_at is not None,
+    })
+
+
+@login_required
+@require_POST
+def request_delete(request, pk):
+    req = get_request_for(request.user, pk)
+    if not workflow.can_delete(req, request.user):
+        messages.error(request, "This request can't be deleted any more – cancel it instead.")
+        return redirect(req)
+    name = f"#{req.pk} {req.item_name}"
+    with transaction.atomic():
+        workflow.delete(req, request.user)
+    messages.success(request, f"Request {name} deleted.")
+    return redirect("home")
+
+
+@login_required
+def request_amend(request, pk):
+    """The purchaser fixing a mistake on a request that's already approved / ordered, without restarting it."""
+    req = get_request_for(request.user, pk)
+    if not workflow.can_amend(req, request.user):
+        raise PermissionDenied
+    form = AmendForm(request.POST or None, instance=req)
+    before = {name: getattr(req, name) for name in form.fields if name != "reason"}
+    before["tier"] = req.tier
+    if request.method == "POST" and form.is_valid():
+        with transaction.atomic():
+            changes = workflow.amend(req, request.user, before, form.cleaned_data["reason"])
+        if not changes:
+            messages.info(request, "Nothing was changed.")
+        elif req.status == Status.AWAITING_PI:
+            messages.warning(request, "Request amended. The new total needs PI approval, so it has gone back to the PI.")
+        else:
+            messages.success(request, "Request amended.")
+        return redirect(req)
+    return render(request, "purchasing/request_amend.html", {"form": form, "req": req})
 
 
 @login_required
@@ -122,6 +162,8 @@ def request_detail(request, pk):
         "tier": req.tier_info,
         "actions": actions,
         "can_edit": workflow.can_edit(req, request.user),
+        "can_amend": workflow.can_amend(req, request.user),
+        "can_delete": workflow.can_delete(req, request.user),
         "events": req.events.select_related("actor"),
         "attachments": req.attachments.all(),
         "off_list": req.method == "purchase_form" and req.is_open and not Supplier.find(req.vendor),

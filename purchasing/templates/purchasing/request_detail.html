@@ -10,7 +10,14 @@
     <span class="tier tier-{{ tier.number }} ms-2 fw-semibold">{{ tier.label }} purchase · {{ tier.range_label }}</span>
   </div>
   <div class="d-flex gap-2 d-print-none">
-    {% if can_edit %}<a href="{% url 'request_edit' req.pk %}" class="btn btn-outline-primary">Edit</a>{% endif %}
+    {% if can_amend %}<a href="{% url 'request_amend' req.pk %}" class="btn btn-outline-primary">Amend</a>
+    {% elif can_edit %}<a href="{% url 'request_edit' req.pk %}" class="btn btn-outline-primary">Edit</a>{% endif %}
+    {% if can_delete %}
+    <form method="post" action="{% url 'request_delete' req.pk %}"
+          onsubmit="return confirm('Delete request #{{ req.pk }} ({{ req.item_name|escapejs }})? This can\'t be undone.')">{% csrf_token %}
+      <button class="btn btn-outline-danger">Delete</button>
+    </form>
+    {% endif %}
     <button class="btn btn-outline-secondary" onclick="window.print()">Print</button>
   </div>
 </div>

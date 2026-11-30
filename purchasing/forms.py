@@ -79,6 +79,79 @@ class PurchaseRequestForm(BootstrapMixin, forms.ModelForm):
         return data
 
 
+class AmendForm(BootstrapMixin, forms.ModelForm):
+    """The purchaser correcting a request after it has been approved / ordered. Doesn't restart the workflow."""
+    reason = forms.CharField(widget=forms.Textarea(attrs={"rows": 2}), label="What's being corrected, and why?",
+                             help_text="Shown in the request's activity and emailed to the requester.")
+
+    REQUEST_FIELDS = ("item_name", "spec", "vendor", "purchase_link", "quantity", "unit_price", "shipping",
+                      "grant_code", "project", "needed_by", "notes")
+    ORDER_FIELDS = ("order_reference", "ordered_at", "actual_price", "replacement_purchased", "replacement_details")
+    RECEIVED_FIELDS = ("received_at",)
+
+    class Meta:
+        model = PurchaseRequest
+        fields = ("item_name", "spec", "vendor", "purchase_link", "quantity", "unit_price", "shipping", "grant_code",
+                  "project", "needed_by", "notes", "order_reference", "ordered_at", "actual_price",
+                  "replacement_purchased", "replacement_details", "received_at")
+        labels = {"unit_price": "Unit price (£)", "shipping": "Shipping / other (£)", "spec": "Spec & justification",
+                  "order_reference": "PO / order number", "ordered_at": "Order date",
+                  "actual_price": "Actual price paid (£)", "replacement_purchased": "Replacement purchased instead",
+                  "replacement_details": "What was bought instead?", "received_at": "Date received"}
+        widgets = {
+            "spec": forms.Textarea(attrs={"rows": 4}),
+            "notes": forms.Textarea(attrs={"rows": 2}),
+            "replacement_details": forms.Textarea(attrs={"rows": 2}),
+            "needed_by": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+            "ordered_at": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+            "received_at": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+            "unit_price": forms.NumberInput(attrs={"step": "0.01", "min": "0"}),
+            "shipping": forms.NumberInput(attrs={"step": "0.01", "min": "0"}),
+            "actual_price": forms.NumberInput(attrs={"step": "0.01", "min": "0"}),
+            "quantity": forms.NumberInput(attrs={"min": "1"}),
+            "replacement_purchased": forms.CheckboxInput(attrs={"class": "form-check-input"}),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        req = self.instance
+        # Only show order / delivery details once the request has got that far.
+        if req.ordered_at is None and req.status != "ordered":
+            for name in self.ORDER_FIELDS:
+                del self.fields[name]
+        if req.received_at is None:
+            del self.fields["received_at"]
+        self.fields["grant_code"].widget.attrs["list"] = "grant-codes"
+        self.fields["vendor"].widget.attrs["list"] = "suppliers"
+        self.suppliers = list(Supplier.objects.filter(active=True).values_list("name", flat=True))
+        self.grant_codes = sorted({c.strip().upper() for c in PurchaseRequest.objects.values_list("grant_code", flat=True) if c.strip()})
+
+    def section(self, names):
+        return [self[name] for name in names if name in self.fields]
+
+    def request_fields(self):
+        return self.section(self.REQUEST_FIELDS)
+
+    def delivery_fields(self):
+        return self.section(self.ORDER_FIELDS + self.RECEIVED_FIELDS)
+
+    def clean_grant_code(self):
+        return self.cleaned_data["grant_code"].strip()
+
+    def clean(self):
+        data = super().clean()
+        vendor = data.get("vendor")
+        # Old / imported requests may name suppliers that aren't on the list; only check a changed vendor.
+        if ("vendor" in self.changed_data and vendor and self.instance.method == Method.PURCHASE_FORM
+                and Supplier.find(vendor) is None):
+            self.add_error("vendor", f"“{vendor}” isn't on the allowed supplier list. Add it on the Suppliers tab first.")
+        if data.get("replacement_purchased") and not data.get("replacement_details"):
+            self.add_error("replacement_details", "Please describe the replacement item.")
+        if "replacement_purchased" in self.fields and not data.get("replacement_purchased"):
+            data["replacement_details"] = ""
+        return data
+
+
 class SupplierForm(BootstrapMixin, forms.ModelForm):
     class Meta:
         model = Supplier

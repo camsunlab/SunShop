@@ -2,7 +2,12 @@
 {% block title %}{% if req %}Edit request{% else %}New request{% endif %}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-3">{% if req %}Edit request #{{ req.pk }}{% else %}New purchase request{% endif %}</h1>
-{% if req %}<div class="alert alert-info">Saving resubmits this request. Anything over £200 goes back to Shijing for approval.</div>{% endif %}
+{% if req %}
+<div class="alert alert-{% if was_approved %}warning{% else %}info{% endif %}">
+  Saving resubmits this request. Anything over £200 goes back to Shijing for approval{% if was_approved %} –
+  <strong>including this one, even though it was already approved</strong>, and the purchaser is told not to order it yet{% endif %}.
+</div>
+{% endif %}
 
 <form method="post" enctype="multipart/form-data">{% csrf_token %}
 {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
